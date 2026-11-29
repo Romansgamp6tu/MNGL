@@ -31,6 +31,7 @@ jobs:
           set -euo pipefail
           branch="automation/vcpkg-registry"
           git fetch origin main
+          main_sha="$(git rev-parse origin/main)"
           remote_sha="$(git ls-remote --heads origin "$branch" | cut -f1 || true)"
           if [[ -n "$remote_sha" ]]; then
             git fetch origin "+refs/heads/$branch:refs/remotes/origin/$branch"
@@ -39,6 +40,7 @@ jobs:
           else
             git checkout -B "$branch" origin/main
           fi
+          echo "base_main_sha=$main_sha" >> "$GITHUB_OUTPUT"
           echo "base_registry_sha=$remote_sha" >> "$GITHUB_OUTPUT"
 
       - name: Check out pinned vcpkg
@@ -87,6 +89,7 @@ jobs:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
           SOURCE_REF: ${{ github.sha }}
           BASE_REGISTRY_SHA: ${{ steps.prepare-registry.outputs.base_registry_sha }}
+          BASE_MAIN_SHA: ${{ steps.prepare-registry.outputs.base_main_sha }}
         run: |
           set -euo pipefail
           git add ports/mngl versions/baseline.json versions/m-/mngl.json
@@ -104,6 +107,11 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "chore(vcpkg): publish MNGL $RELEASE_VERSION"
 
+          current_main_sha="$(git ls-remote --heads origin main | cut -f1 || true)"
+          if [[ "$current_main_sha" != "$BASE_MAIN_SHA" ]]; then
+            echo "main changed while this release was being prepared; rerun the workflow." >&2
+            exit 1
+          fi
           remote_sha="$(git ls-remote --heads origin "$branch" | cut -f1 || true)"
           if [[ "$remote_sha" != "$BASE_REGISTRY_SHA" ]]; then
             echo "The registry branch changed while this release was being prepared; rerun the workflow." >&2
