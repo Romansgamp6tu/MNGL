@@ -107,15 +107,19 @@ find_package(MNGL CONFIG REQUIRED)
 target_link_libraries(my_game PRIVATE MNGL::MNGL)
 ```
 
-Чтобы выпустить новую версию registry, обновите версию порта и commit исходников
-в `ports/mngl`, затем из корня репозитория выполните:
+При публикации GitHub Release с тегом `vX.Y.Z` workflow автоматически готовит
+обновление registry: берёт исходный commit тега, синхронизирует версию в
+manifest порта и CMake-параметре `MNGL_PACKAGE_VERSION`, запускает
+`vcpkg x-add-version` для записи версии и baseline, затем открывает PR в
+`main`. После проверки и слияния PR укажите его commit SHA как `baseline`
+в `vcpkg-configuration.json`.
+
+Если меняется только упаковка порта без нового релиза MNGL, увеличьте
+`port-version` в `ports/mngl/vcpkg.json`, затем обновите базу версий:
 
 ```sh
-vcpkg --x-builtin-ports-root=./ports --x-builtin-registry-versions-dir=./versions x-add-version --all --verbose
+vcpkg --x-builtin-ports-root=./ports --x-builtin-registry-versions-dir=./versions x-add-version mngl --verbose
 ```
-
-Закоммитьте изменения `versions/` и обновите `baseline` в конфигурации
-потребителя на commit SHA, содержащий новую версию.
 
 ## Минимальный CMake-проект
 
