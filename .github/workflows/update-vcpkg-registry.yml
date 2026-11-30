@@ -71,6 +71,7 @@ jobs:
           python3 scripts/update-vcpkg-registry.py update \
             --version "$version" \
             --source-ref "$SOURCE_REF"
+          ./vcpkg-tool/vcpkg format-manifest ports/mngl/vcpkg.json
           git add ports/mngl
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "branch=automation/vcpkg-registry" >> "$GITHUB_OUTPUT"
