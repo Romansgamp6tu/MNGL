@@ -1,0 +1,195 @@
+name: Update MNGL vcpkg registry
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  update-registry:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      VCPKG_DISABLE_METRICS: "1"
+      VCPKG_MAX_CONCURRENCY: "2"
+    steps:
+      - name: Check out the current main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Prepare the registry update branch
+        id: prepare-registry
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch="automation/vcpkg-registry"
+          git fetch origin main
+          main_sha="$(git rev-parse origin/main)"
+          remote_sha="$(git ls-remote --heads origin "$branch" | cut -f1 || true)"
+          if [[ -n "$remote_sha" ]]; then
+            git fetch origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+            git checkout -B "$branch" "refs/remotes/origin/$branch"
+            git rebase origin/main
+          else
+            git checkout -B "$branch" origin/main
+          fi
+          echo "base_main_sha=$main_sha" >> "$GITHUB_OUTPUT"
+          echo "base_registry_sha=$remote_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Check out pinned vcpkg
+        uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: ba33ef1a2fb3c6519e819cd767bb8fd1677f1323
+          path: vcpkg-tool
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Bootstrap vcpkg
+        run: ./vcpkg-tool/bootstrap-vcpkg.sh -disableMetrics
+
+      - name: Synchronize the port with the release tag
+        id: release
+        shell: bash
+        env:
+          SOURCE_REF: ${{ github.sha }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$RELEASE_TAG" != v* ]]; then
+            echo "Expected a release tag beginning with v, got: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          version="$(printf '%s' "$RELEASE_TAG" | cut -c2-)"
+          python3 scripts/update-vcpkg-registry.py update \
+            --version "$version" \
+            --source-ref "$SOURCE_REF"
+          git add ports/mngl
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "branch=automation/vcpkg-registry" >> "$GITHUB_OUTPUT"
+
+      - name: Update the vcpkg version database and baseline
+        run: |
+          ./vcpkg-tool/vcpkg \
+            --x-builtin-ports-root="$GITHUB_WORKSPACE/ports" \
+            --x-builtin-registry-versions-dir="$GITHUB_WORKSPACE/versions" \
+            x-add-version mngl --overwrite-version --verbose
+
+      - name: Stage and verify the release metadata
+        id: registry
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          SOURCE_REF: ${{ github.sha }}
+          BASE_REGISTRY_SHA: ${{ steps.prepare-registry.outputs.base_registry_sha }}
+          BASE_MAIN_SHA: ${{ steps.prepare-registry.outputs.base_main_sha }}
+        run: |
+          set -euo pipefail
+          git add ports/mngl versions/baseline.json versions/m-/mngl.json
+          python3 scripts/update-vcpkg-registry.py verify \
+            --version "$RELEASE_VERSION" \
+            --source-ref "$SOURCE_REF"
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "The registry already records this release."
+            exit 0
+          fi
+
+          branch="automation/vcpkg-registry"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(vcpkg): publish MNGL $RELEASE_VERSION"
+
+          current_main_sha="$(git ls-remote --heads origin main | cut -f1 || true)"
+          if [[ "$current_main_sha" != "$BASE_MAIN_SHA" ]]; then
+            echo "main changed while this release was being prepared; rerun the workflow." >&2
+            exit 1
+          fi
+          remote_sha="$(git ls-remote --heads origin "$branch" | cut -f1 || true)"
+          if [[ "$remote_sha" != "$BASE_REGISTRY_SHA" ]]; then
+            echo "The registry branch changed while this release was being prepared; rerun the workflow." >&2
+            exit 1
+          fi
+          if [[ -n "$remote_sha" ]]; then
+            git push --force-with-lease="refs/heads/$branch:$remote_sha" \
+              origin "HEAD:refs/heads/$branch"
+          else
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update the registry pull request
+        if: steps.registry.outputs.changed == 'true'
+        uses: actions/github-script@v7
+        env:
+          REGISTRY_BRANCH: ${{ steps.release.outputs.branch }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          SOURCE_REF: ${{ github.sha }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const branch = process.env.REGISTRY_BRANCH;
+            const head = owner + ":" + branch;
+            const title = "chore(vcpkg): publish MNGL " + process.env.RELEASE_VERSION;
+            const body = [
+              "Generated for release tag " + process.env.RELEASE_TAG + ".",
+              "",
+              "Port and CMake package version: " + process.env.RELEASE_VERSION,
+              "Pinned MNGL source commit: " + process.env.SOURCE_REF,
+              "Updates the vcpkg version database and registry baseline.",
+              "",
+              "Merge this PR to publish the new version in the Git registry.",
+            ].join("\n");
+
+            const pullRequests = await github.paginate(github.rest.pulls.list, {
+              owner,
+              repo,
+              state: "all",
+              base: "main",
+              head,
+            });
+            const open = pullRequests.find((pull) => pull.state === "open");
+            if (open) {
+              await github.rest.pulls.update({
+                owner,
+                repo,
+                pull_number: open.number,
+                title,
+                body,
+              });
+              core.info("Updated " + open.html_url);
+              return;
+            }
+
+            const closed = pullRequests.find((pull) => pull.state === "closed" && !pull.merged_at);
+            if (closed) {
+              const reopened = await github.rest.pulls.update({
+                owner,
+                repo,
+                pull_number: closed.number,
+                state: "open",
+                title,
+                body,
+              });
+              core.info("Reopened " + reopened.data.html_url);
+              return;
+            }
+
+            const created = await github.rest.pulls.create({
+              owner,
+              repo,
+              title,
+              body,
+              head: branch,
+              base: "main",
+            });
+            core.info("Created " + created.data.html_url);
+

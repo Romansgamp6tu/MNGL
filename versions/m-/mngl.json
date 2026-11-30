@@ -1,0 +1,10 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg-port-versioning.schema.json",
+  "versions": [
+    {
+      "git-tree": "7887b9fee857fb2c51bc299c9cdfa551da2c6ed0",
+      "version-semver": "0.2.5-alpha",
+      "port-version": 0
+    }
+  ]
+}
