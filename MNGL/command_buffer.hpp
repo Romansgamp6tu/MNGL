@@ -29,6 +29,7 @@ namespace mngl
 namespace mngl::gpu
 {
 	class batcher2d;
+	class buffer;
 	class render_pass;
 	class compute_pass;
 	namespace detail
@@ -240,6 +241,7 @@ namespace mngl::gpu
 		};
 
 		friend class batcher2d;
+		friend class buffer;
 		friend class render_pass;
 		friend class compute_pass;
 		friend class detail::gpu_copy_pass;

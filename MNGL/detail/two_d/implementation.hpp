@@ -830,18 +830,15 @@ namespace mngl::two_d
 		}
 
 		command_buffer.retain_resource(m_storage);
-		const auto staged_size = m_storage->vertex_buffer.stage_upload(
-		    m_storage->device.raw(),
-		    std::as_bytes(std::span<const detail::resident_mesh_vertex>(packed_vertices)));
 		gpu::detail::gpu_copy_pass copy_pass(command_buffer);
-		m_storage->vertex_buffer.preserve_contents_for_update(copy_pass);
+		m_storage->vertex_buffer.stage_partial_upload(
+		    m_storage->device, command_buffer, copy_pass,
+		    std::as_bytes(std::span<const detail::resident_mesh_vertex>(packed_vertices)));
 		for (const auto& upload : pending)
 		{
 			m_storage->vertex_buffer.record_upload(copy_pass, upload.size, false, upload.destination_offset,
 			                                       upload.source_offset);
 		}
-		(void)staged_size;
-
 		for (const auto& upload : pending)
 		{
 			auto& block = m_storage->blocks[upload.block_index];

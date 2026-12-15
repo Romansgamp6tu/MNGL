@@ -7,10 +7,12 @@
 #include "command_buffer.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <format>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -142,9 +144,8 @@ namespace mngl::gpu
 		buffer(buffer&& other) noexcept
 		    : m_device_owner(std::move(other.m_device_owner)),
 		      m_device(std::exchange(other.m_device, nullptr)),
-		      m_handle(std::exchange(other.m_handle, nullptr)),
-		      m_update_buffer(std::exchange(other.m_update_buffer, nullptr)),
-		      m_update_capacity(std::exchange(other.m_update_capacity, 0)),
+		      m_handle(std::exchange(other.m_handle, nullptr)), m_spare(std::exchange(other.m_spare, {})),
+		      m_pending_update(std::move(other.m_pending_update)),
 		      m_transfer_buffer(std::exchange(other.m_transfer_buffer, nullptr)),
 		      m_size(std::exchange(other.m_size, 0)),
 		      m_transfer_capacity(std::exchange(other.m_transfer_capacity, 0)), m_usage(other.m_usage)
@@ -159,8 +160,8 @@ namespace mngl::gpu
 				m_device_owner = std::move(other.m_device_owner);
 				m_device = std::exchange(other.m_device, nullptr);
 				m_handle = std::exchange(other.m_handle, nullptr);
-				m_update_buffer = std::exchange(other.m_update_buffer, nullptr);
-				m_update_capacity = std::exchange(other.m_update_capacity, 0);
+				m_spare = std::exchange(other.m_spare, {});
+				m_pending_update = std::move(other.m_pending_update);
 				m_transfer_buffer = std::exchange(other.m_transfer_buffer, nullptr);
 				m_size = std::exchange(other.m_size, 0);
 				m_transfer_capacity = std::exchange(other.m_transfer_capacity, 0);
@@ -169,9 +170,15 @@ namespace mngl::gpu
 			return *this;
 		}
 
-		[[nodiscard]] SDL_GPUBuffer* raw() const noexcept { return m_handle; }
+		[[nodiscard]] SDL_GPUBuffer* raw() const noexcept
+		{
+			return use_updated_buffer() ? m_pending_update->current.handle : m_handle;
+		}
 		[[nodiscard]] SDL_GPUDevice* device_raw() const noexcept { return m_device; }
-		[[nodiscard]] std::uint32_t size() const noexcept { return m_size; }
+		[[nodiscard]] std::uint32_t size() const noexcept
+		{
+			return use_updated_buffer() ? m_pending_update->current.capacity : m_size;
+		}
 		[[nodiscard]] buffer_usage usage() const noexcept { return m_usage; }
 		[[nodiscard]] bool valid() const noexcept { return m_handle != nullptr; }
 		explicit operator bool() const noexcept { return valid(); }
@@ -181,10 +188,10 @@ namespace mngl::gpu
 			if (m_device && m_handle)
 				SDL_ReleaseGPUBuffer(m_device, m_handle);
 			m_handle = nullptr;
-			if (m_device && m_update_buffer)
-				SDL_ReleaseGPUBuffer(m_device, m_update_buffer);
-			m_update_buffer = nullptr;
-			m_update_capacity = 0;
+			if (m_spare.handle)
+				SDL_ReleaseGPUBuffer(m_device, m_spare.handle);
+			m_spare = {};
+			m_pending_update.reset();
 			release_transfer_buffer();
 			m_device = nullptr;
 			m_device_owner.reset();
@@ -231,13 +238,23 @@ namespace mngl::gpu
 			{
 				throw std::invalid_argument("GPU buffer and command buffer must use the same device");
 			}
-			const std::uint32_t staged_size = stage_upload(device, std::as_bytes(data));
-			if (staged_size == 0)
-			{
-				return;
-			}
+			reconcile_update(&cmd);
 			detail::gpu_copy_pass copy_pass(cmd);
-			record_upload(copy_pass, staged_size, cycle);
+			if (m_pending_update)
+			{
+				stage_transfer(std::as_bytes(data), upload_size);
+				if (upload_size > size())
+				{
+					prepare_spare(*m_pending_update, grow_capacity(size(), upload_size));
+					std::swap(m_pending_update->current, m_pending_update->spare);
+					cycle = true;
+				}
+			}
+			else
+			{
+				(void)stage_upload(device, std::as_bytes(data));
+			}
+			record_upload(copy_pass, upload_size, cycle);
 		}
 
 		template <typename T>
@@ -276,7 +293,8 @@ namespace mngl::gpu
 			}
 			const auto destination_offset = static_cast<std::uint32_t>(first_element * sizeof(T));
 			const auto upload_size = checked_size(data.size_bytes());
-			if (destination_offset > m_size || upload_size > m_size - destination_offset) [[unlikely]]
+			const auto capacity = size();
+			if (destination_offset > capacity || upload_size > capacity - destination_offset) [[unlikely]]
 			{
 				throw std::out_of_range("GPU buffer update range exceeds the allocated buffer size");
 			}
@@ -285,15 +303,9 @@ namespace mngl::gpu
 				throw std::invalid_argument("GPU buffer cannot be updated using a different device");
 			}
 			m_device_owner = dev;
-			const auto staged_size = stage_upload(dev.raw(), std::as_bytes(data));
-			if (staged_size == 0)
-			{
-				return;
-			}
 			detail::gpu_copy_pass copy_pass(cmd);
-			// Preserve untouched bytes before writing the requested range.
-			preserve_contents_for_update(copy_pass);
-			record_upload(copy_pass, staged_size, false, destination_offset);
+			stage_partial_upload(dev, cmd, copy_pass, std::as_bytes(data));
+			record_upload(copy_pass, upload_size, false, destination_offset);
 		}
 
 		template <typename T>
@@ -320,33 +332,117 @@ namespace mngl::gpu
 		friend class batcher2d;
 		friend class ::mngl::two_d::mesh;
 
-		void preserve_contents_for_update(detail::gpu_copy_pass& copy_pass)
+		struct allocation
 		{
-			if (!m_update_buffer || m_update_capacity < m_size)
-			{
-				SDL_GPUBufferCreateInfo info{};
-				info.usage = static_cast<SDL_GPUBufferUsageFlags>(m_usage);
-				info.size = m_size;
-				auto* replacement = SDL_CreateGPUBuffer(m_device, &info);
-				if (!replacement) [[unlikely]]
-				{
-					throw sdl_error("Failed to allocate GPU buffer for a partial update: ");
-				}
-				if (m_update_buffer)
-				{
-					SDL_ReleaseGPUBuffer(m_device, m_update_buffer);
-				}
-				m_update_buffer = replacement;
-				m_update_capacity = m_size;
-			}
+			SDL_GPUBuffer* handle = nullptr;
+			std::uint32_t capacity = 0;
+		};
 
-			// Cycling a partial upload would discard every untouched byte. Copy into the spare
-			// buffer first; cycling that destination also preserves earlier draws of either buffer.
-			const SDL_GPUBufferLocation source{.buffer = m_handle, .offset = 0};
-			const SDL_GPUBufferLocation destination{.buffer = m_update_buffer, .offset = 0};
-			SDL_CopyGPUBufferToBuffer(copy_pass.raw(), &source, &destination, m_size, true);
-			std::swap(m_handle, m_update_buffer);
-			std::swap(m_size, m_update_capacity);
+		struct partial_update
+		{
+			enum class outcome
+			{
+				pending,
+				submitted,
+				canceled
+			};
+
+			device owner;
+			SDL_GPUCommandBuffer* command;
+			allocation current;
+			allocation spare;
+			std::atomic<outcome> status{outcome::pending};
+
+			partial_update(const device& dev, SDL_GPUCommandBuffer* cmd) : owner(dev), command(cmd) {}
+			partial_update(const partial_update&) = delete;
+			partial_update& operator=(const partial_update&) = delete;
+			~partial_update()
+			{
+				if (current.handle)
+					SDL_ReleaseGPUBuffer(owner.raw(), current.handle);
+				if (spare.handle)
+					SDL_ReleaseGPUBuffer(owner.raw(), spare.handle);
+			}
+		};
+
+		[[nodiscard]] bool use_updated_buffer() const noexcept
+		{
+			return m_pending_update && m_pending_update->current.handle &&
+			       m_pending_update->status.load(std::memory_order_acquire) !=
+			           partial_update::outcome::canceled;
+		}
+
+		void reconcile_update(command_buffer* cmd = nullptr)
+		{
+			if (!m_pending_update)
+				return;
+			auto& update = *m_pending_update;
+			const auto status = update.status.load(std::memory_order_acquire);
+			if (status == partial_update::outcome::pending)
+			{
+				if (!cmd || update.command != cmd->raw()) [[unlikely]]
+					throw std::logic_error(
+					    "GPU buffer has a partial update in another unsubmitted command buffer");
+				return;
+			}
+			auto current = std::exchange(update.current, {});
+			if (status == partial_update::outcome::submitted && current.handle)
+			{
+				m_spare = {m_handle, m_size};
+				m_handle = current.handle;
+				m_size = current.capacity;
+			}
+			else
+			{
+				m_spare = current;
+			}
+			m_pending_update.reset();
+		}
+
+		void prepare_spare(partial_update& update, std::uint32_t capacity)
+		{
+			if (update.spare.capacity == capacity)
+				return;
+			SDL_GPUBufferCreateInfo info{};
+			info.usage = static_cast<SDL_GPUBufferUsageFlags>(m_usage);
+			info.size = capacity;
+			auto* replacement = SDL_CreateGPUBuffer(m_device, &info);
+			if (!replacement) [[unlikely]]
+				throw sdl_error("Failed to allocate GPU buffer for a partial update: ");
+			if (update.spare.handle)
+				SDL_ReleaseGPUBuffer(m_device, update.spare.handle);
+			update.spare = {replacement, capacity};
+		}
+
+		void stage_partial_upload(const device& dev, command_buffer& cmd, detail::gpu_copy_pass& copy_pass,
+		                          std::span<const std::byte> data)
+		{
+			reconcile_update(&cmd);
+			stage_transfer(data, checked_size(data.size_bytes()));
+			const auto capacity = size();
+			if (!m_pending_update)
+			{
+				auto update = std::make_shared<partial_update>(dev, cmd.raw());
+				update->spare = std::exchange(m_spare, {});
+				prepare_spare(*update, capacity);
+				cmd.on_completion(
+				    [update](bool submitted)
+				    {
+					    update->status.store(submitted ? partial_update::outcome::submitted
+						                               : partial_update::outcome::canceled,
+						                     std::memory_order_release);
+				    });
+				m_pending_update = std::move(update);
+			}
+			else
+			{
+				prepare_spare(*m_pending_update, capacity);
+			}
+			// Keep the committed buffer out of the rotation until this command is submitted.
+			const SDL_GPUBufferLocation source{.buffer = raw(), .offset = 0};
+			const SDL_GPUBufferLocation destination{.buffer = m_pending_update->spare.handle, .offset = 0};
+			SDL_CopyGPUBufferToBuffer(copy_pass.raw(), &source, &destination, capacity, true);
+			std::swap(m_pending_update->current, m_pending_update->spare);
 		}
 
 		[[nodiscard]] std::uint32_t stage_upload(SDL_GPUDevice* device, std::span<const std::byte> data)
@@ -364,6 +460,7 @@ namespace mngl::gpu
 			{
 				throw std::invalid_argument("GPU buffer cannot be uploaded using a different device");
 			}
+			reconcile_update();
 
 			// Grow geometrically so a changing workload does not recreate the GPU buffer every frame.
 			if (upload_size > m_size || !m_handle)
@@ -386,6 +483,12 @@ namespace mngl::gpu
 				m_size = capacity;
 			}
 
+			stage_transfer(data, upload_size);
+			return upload_size;
+		}
+
+		void stage_transfer(std::span<const std::byte> data, std::uint32_t upload_size)
+		{
 			if (!m_transfer_buffer || upload_size > m_transfer_capacity)
 			{
 				const std::uint32_t capacity = grow_capacity(m_transfer_capacity, upload_size);
@@ -412,7 +515,6 @@ namespace mngl::gpu
 
 			std::memcpy(mapped, data.data(), upload_size);
 			SDL_UnmapGPUTransferBuffer(m_device, m_transfer_buffer);
-			return upload_size;
 		}
 
 		void record_upload(detail::gpu_copy_pass& copy_pass, std::uint32_t upload_size, bool cycle,
@@ -430,9 +532,11 @@ namespace mngl::gpu
 			{
 				throw std::invalid_argument("GPU buffer and copy pass must use the same device");
 			}
-			if (!m_handle || !m_transfer_buffer || source_offset > m_transfer_capacity ||
-			    upload_size > m_transfer_capacity - source_offset || destination_offset > m_size ||
-			    upload_size > m_size - destination_offset) [[unlikely]]
+			auto* target = raw();
+			const auto capacity = size();
+			if (!target || !m_transfer_buffer || source_offset > m_transfer_capacity ||
+			    upload_size > m_transfer_capacity - source_offset || destination_offset > capacity ||
+			    upload_size > capacity - destination_offset) [[unlikely]]
 			{
 				throw std::logic_error("GPU buffer upload was not staged before recording");
 			}
@@ -440,7 +544,7 @@ namespace mngl::gpu
 			SDL_GPUTransferBufferLocation src_location{.transfer_buffer = m_transfer_buffer,
 			                                           .offset = source_offset};
 			SDL_GPUBufferRegion dst_region{
-			    .buffer = m_handle, .offset = destination_offset, .size = upload_size};
+			    .buffer = target, .offset = destination_offset, .size = upload_size};
 			SDL_UploadToGPUBuffer(copy_pass.raw(), &src_location, &dst_region, cycle);
 		}
 
@@ -477,8 +581,8 @@ namespace mngl::gpu
 		std::optional<device> m_device_owner;
 		SDL_GPUDevice* m_device = nullptr;
 		SDL_GPUBuffer* m_handle = nullptr;
-		SDL_GPUBuffer* m_update_buffer = nullptr;
-		std::uint32_t m_update_capacity = 0;
+		allocation m_spare;
+		std::shared_ptr<partial_update> m_pending_update;
 		SDL_GPUTransferBuffer* m_transfer_buffer = nullptr;
 		std::uint32_t m_size = 0;
 		std::uint32_t m_transfer_capacity = 0;

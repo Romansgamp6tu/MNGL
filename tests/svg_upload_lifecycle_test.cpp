@@ -128,6 +128,7 @@ namespace
 		mngl::gpu::command_buffer initial_upload(device);
 		buffer.upload(device, initial_upload, std::span<const std::uint32_t>(original));
 		initial_upload.submit();
+		const auto* initial_handle = buffer.raw();
 
 		const std::array<std::uint32_t, 1> canceled_value{99};
 		mngl::gpu::command_buffer canceled_update(device);
@@ -138,6 +139,17 @@ namespace
 
 		const std::array<std::uint32_t, 1> first_value{55};
 		const std::array<std::uint32_t, 1> last_value{66};
+		{
+			mngl::gpu::command_buffer abandoned(device);
+			buffer.upload_range(device, abandoned, 0, std::span<const std::uint32_t>(first_value));
+			buffer.upload_range(device, abandoned, 3, std::span<const std::uint32_t>(last_value));
+			mngl::gpu::command_buffer moved(std::move(abandoned));
+		}
+		require(buffer.raw() == initial_handle &&
+		            read_buffer(device, buffer) ==
+		                std::vector<std::uint32_t>(original.begin(), original.end()),
+		        "Discarding multiple partial updates must restore the committed buffer");
+
 		mngl::gpu::command_buffer submitted_updates(device);
 		buffer.upload_range(device, submitted_updates, 0, std::span<const std::uint32_t>(first_value));
 		buffer.upload_range(device, submitted_updates, 3, std::span<const std::uint32_t>(last_value));
