@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   update-registry:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -153,7 +153,7 @@ jobs:
           REGISTRY_BRANCH: ${{ steps.release.outputs.branch }}
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
           SOURCE_REF: ${{ steps.release.outputs.source_ref }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: v${{ steps.release.outputs.version }}
         with:
           script: |
             const { owner, repo } = context.repo;
