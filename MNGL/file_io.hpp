@@ -1,14 +1,21 @@
 #pragma once
 
+#include "detail/atomic_file.hpp"
+
+#include <concepts>
 #include <cstddef>
 
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <format>
+#include <functional>
 #include <limits>
+#include <ostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace mngl
@@ -51,6 +58,37 @@ namespace mngl
 		}
 
 		return buffer;
+	}
+
+	// Serialize to a temporary file next to the destination and replace it only
+	// after writing and closing succeed. The writer must not close or retain the stream.
+	template <std::invocable<std::ostream&> Writer>
+	void write_file_atomically(const std::filesystem::path& path, Writer&& writer)
+	{
+		if (path.empty())
+		{
+			throw std::invalid_argument("File path must not be empty");
+		}
+		const auto destination = std::filesystem::absolute(path);
+		detail::atomic_temporary_file temporary(destination);
+		std::invoke(std::forward<Writer>(writer), static_cast<std::ostream&>(temporary.stream()));
+		temporary.replace(destination);
+	}
+
+	inline void write_file_atomically(const std::filesystem::path& path, std::string_view contents)
+	{
+		if (contents.size() > static_cast<std::uintmax_t>(std::numeric_limits<std::streamsize>::max()))
+		{
+			throw std::length_error("File is too large to write");
+		}
+		const auto write = [contents](std::ostream& output)
+		{
+			if (!contents.empty())
+			{
+				output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+			}
+		};
+		write_file_atomically(path, write);
 	}
 
 } // namespace mngl

@@ -724,6 +724,11 @@ if(BUILD_TESTING)
 	set_tests_properties(mngl_imgui_offscreen_mouse_routing_test PROPERTIES TIMEOUT 15)
 	add_executable(mngl_imgui_swapchain_format_regression_test tests/imgui_swapchain_format_regression_test.cpp)
 	target_link_libraries(mngl_imgui_swapchain_format_regression_test PRIVATE mngl)
+	target_compile_definitions(mngl_imgui_swapchain_format_regression_test PRIVATE
+		"MNGL_TEST_GUI_FONT_PATH=\"${CMAKE_CURRENT_SOURCE_DIR}/MNGL/imgui/misc/fonts/Roboto-Medium.ttf\"")
+	if(MSVC)
+		target_compile_options(mngl_imgui_swapchain_format_regression_test PRIVATE /utf-8)
+	endif()
 	mngl_copy_default_2d_shaders(mngl_imgui_swapchain_format_regression_test)
 	add_test(NAME mngl_imgui_swapchain_format_regression_test COMMAND mngl_imgui_swapchain_format_regression_test)
 	set_tests_properties(mngl_imgui_swapchain_format_regression_test PROPERTIES

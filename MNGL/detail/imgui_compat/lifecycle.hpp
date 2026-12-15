@@ -35,7 +35,8 @@ namespace mngl
 			io.IniFilename = "MNGL_imgui.ini";
 			io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
 			m_applied_scale = effective_scale();
-			imgui_compat::detail::apply_vs_dark_style(m_applied_scale);
+			imgui_compat::detail::apply_ui_scale(ImGui::GetStyle(), m_applied_scale);
+			imgui_compat::detail::apply_vs_dark_style(ImGui::GetStyle());
 			initialize_fonts(font_config);
 
 			if (!ImGui_ImplSDL3_InitForSDLGPU(window.raw())) [[unlikely]]
@@ -43,6 +44,17 @@ namespace mngl
 				throw sdl_error("Failed to initialize the Dear ImGui SDL3 backend: ");
 			}
 			ImGui_ImplSDL3_SetMouseCaptureMode(ImGui_ImplSDL3_MouseCaptureMode_EnabledAfterDrag);
+
+			ImGuiPlatformIO& platform = ImGui::GetPlatformIO();
+			platform_set_ime_data = platform.Platform_SetImeDataFn;
+			platform.Platform_ImeUserData = this;
+			platform.Platform_SetImeDataFn =
+			    [](ImGuiContext* current, ImGuiViewport* viewport, ImGuiPlatformImeData* data) noexcept
+			{
+				auto& owner = *static_cast<imgui_context*>(ImGui::GetPlatformIO().Platform_ImeUserData);
+				owner.text_input_requested = data->WantTextInput || data->WantVisible;
+				owner.platform_set_ime_data(current, viewport, data);
+			};
 
 			ImGui_ImplSDLGPU3_InitInfo init_info{};
 			init_info.Device = window.gpu_device().raw();
@@ -63,6 +75,34 @@ namespace mngl
 			shutdown();
 			throw;
 		}
+	}
+
+	inline void imgui_context::set_theme(imgui_compat::theme value)
+	{
+		if (value == m_theme)
+		{
+			return;
+		}
+		make_current();
+		switch (value)
+		{
+		case imgui_compat::theme::light:
+			ImGui::StyleColorsLight();
+			break;
+		case imgui_compat::theme::dark:
+			imgui_compat::detail::apply_vs_dark_style(ImGui::GetStyle());
+			break;
+		default:
+			throw std::invalid_argument("Invalid Dear ImGui theme");
+		}
+		m_theme = value;
+	}
+
+	inline mngl::color imgui_context::dock_background_color() const
+	{
+		make_current();
+		const auto& color = ImGui::GetStyle().Colors[ImGuiCol_DockingEmptyBg];
+		return {color.x, color.y, color.z, color.w};
 	}
 
 	inline void imgui_context::initialize_fonts(const imgui_compat::font_config& config)
@@ -227,7 +267,7 @@ namespace mngl
 		if (std::abs(needed_scale - m_applied_scale) > 0.001f)
 		{
 			m_applied_scale = needed_scale;
-			imgui_compat::detail::apply_vs_dark_style(m_applied_scale);
+			imgui_compat::detail::apply_ui_scale(ImGui::GetStyle(), m_applied_scale);
 		}
 
 		if (target)

@@ -9,6 +9,7 @@
 #include <MNGL/extras/tree_renderer.hpp>
 #include <MNGL/frame_graph.hpp>
 #include <MNGL/imgui_compat.hpp>
+#include <MNGL/interpolation.hpp>
 #include <MNGL/line.hpp>
 #include <MNGL/mod_loader.hpp>
 #include <MNGL/paths.hpp>
@@ -17,8 +18,20 @@
 #include <MNGL/render_pass.hpp>
 #include <MNGL/storage.hpp>
 
+#include <chrono>
 #include <concepts>
 #include <type_traits>
+
+namespace
+{
+	using namespace std::chrono_literals;
+
+	static_assert(mngl::interpolation_progress(-20ms, 1s) == 0.0);
+	static_assert(mngl::interpolation_progress(250ms, 1s, mngl::easing::smoothstep) == 0.15625);
+	static_assert(mngl::interpolation_progress(1200ms, 1s) == 1.0);
+	static_assert(mngl::interpolate_over_time(4.0, 0.0, 250ms, 1s) == 3.0);
+	static_assert(mngl::interpolate_over_time(4.0, 0.0, 0ms, 0ms) == 0.0);
+} // namespace
 
 // Instantiate template bodies so delayed MSVC parsing cannot hide incorrect SDL handle types.
 void check_render_uniform_templates(const mngl::gpu::render_pass& pass)

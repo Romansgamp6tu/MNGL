@@ -4,6 +4,7 @@
 #include <MNGL/async_io.hpp>
 #include <MNGL/dialog.hpp>
 #include <MNGL/event.hpp>
+#include <MNGL/file_io.hpp>
 #include <MNGL/hit_test.hpp>
 #include <MNGL/color.hpp>
 #include <MNGL/rectangle.hpp>
@@ -331,6 +332,56 @@ namespace
 		        "Point bounds were nonempty without any point inside the clip");
 	}
 
+	void test_atomic_file_write()
+	{
+		temporary_directory temporary;
+		const auto destination = temporary.path / std::filesystem::path(u8"сеанс.txt");
+		mngl::write_file_atomically(destination, "previous");
+		mngl::write_file_atomically(destination, [](std::ostream& output) { output << "new value"; });
+		const auto committed = mngl::read_binary_file(destination);
+		require(std::string(committed.begin(), committed.end()) == "new value",
+		        "Atomic write did not replace the previous contents");
+
+		const auto failing_writer = [](std::ostream& output)
+		{
+			output << "partial contents";
+			throw std::runtime_error("serializer failed");
+		};
+		bool writer_failed = false;
+		try
+		{
+			mngl::write_file_atomically(destination, failing_writer);
+		}
+		catch (const std::runtime_error& error)
+		{
+			writer_failed = std::string_view(error.what()) == "serializer failed";
+		}
+		require(writer_failed && mngl::read_binary_file(destination) == committed,
+		        "A failed serializer changed the existing file");
+
+		const auto directory = temporary.path / "directory";
+		std::filesystem::create_directory(directory);
+		bool replacement_failed = false;
+		try
+		{
+			mngl::write_file_atomically(directory, "cannot replace a directory");
+		}
+		catch (const std::filesystem::filesystem_error&)
+		{
+			replacement_failed = true;
+		}
+		require(replacement_failed && std::filesystem::is_directory(directory),
+		        "Failed replacement modified its destination");
+		for (const auto& entry : std::filesystem::directory_iterator(temporary.path))
+		{
+			require(entry.path() == destination || entry.path() == directory,
+			        "Atomic write left a temporary file");
+		}
+
+		mngl::write_file_atomically(destination, std::string_view{});
+		require(mngl::read_binary_file(destination).empty(), "Empty atomic write did not clear the file");
+	}
+
 	void test_files()
 	{
 		temporary_directory temporary;
@@ -515,6 +566,7 @@ int main(int argc, char** argv)
 		test_color_encoding();
 		test_rectangle_contracts();
 		test_files();
+		test_atomic_file_write();
 		test_dialog_arguments();
 		test_process_input(std::filesystem::absolute(argv[0]).string());
 		auto result =

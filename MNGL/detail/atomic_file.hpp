@@ -63,6 +63,7 @@ namespace mngl::detail
 
 		~atomic_temporary_file()
 		{
+			m_stream.exceptions(std::ios::goodbit);
 			if (m_stream.is_open())
 				m_stream.close();
 			cleanup();
@@ -96,6 +97,7 @@ namespace mngl::detail
 #else
 			std::filesystem::rename(m_path, destination);
 #endif
+			m_path.clear();
 		}
 
 	private:

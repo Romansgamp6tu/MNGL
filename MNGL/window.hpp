@@ -713,6 +713,20 @@ namespace mngl
 
 		bool has_keyboard_focus() const { return (SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS) != 0; }
 
+		// Call on the main thread after determining whether an editor is active.
+		// Text input is enabled only while this window has keyboard focus.
+		void set_text_input(bool editor_active)
+		{
+			if (!SDL_IsMainThread() || !win) [[unlikely]]
+				throw std::logic_error("Text input requires a live window on the SDL main thread");
+
+			const bool enable = editor_active && has_keyboard_focus();
+			if (SDL_TextInputActive(win) == enable)
+				return;
+			if (!(enable ? SDL_StartTextInput(win) : SDL_StopTextInput(win))) [[unlikely]]
+				throw sdl_error(enable ? "Failed to start text input" : "Failed to stop text input");
+		}
+
 		[[deprecated("Use mngl::clipboard::set_text() from <MNGL/clipboard.hpp>")]]
 		void clipboard_text(const char* text)
 		{

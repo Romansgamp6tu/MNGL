@@ -2,11 +2,12 @@
 #define APP_VERSION 1
 #define APP_FLAGS (SDL_INIT_VIDEO | SDL_INIT_EVENTS)
 
-#include <MNGL/detail/imgui_compat/widgets.hpp>
+#include <MNGL/imgui_compat.hpp>
 #include <MNGL/render_window.hpp>
 #include <MNGL/runtime.hpp>
 
 #include <array>
+#include <cmath>
 #include <exception>
 #include <iostream>
 #include <stdexcept>
@@ -86,8 +87,31 @@ namespace
 		flags.hidden = true;
 		mngl::render_window window("MNGL format regression", {320, 240}, flags);
 		window.enable_hit_testing();
-		mngl::imgui_context gui(window);
+		const mngl::imgui_compat::font_source fallback{MNGL_TEST_GUI_FONT_PATH};
+		const auto selected = mngl::imgui_compat::select_system_font(U"Ёяλ", fallback);
+		require(mngl::imgui_compat::select_system_font(U"\uffff", fallback).file == fallback.file,
+		        "System font selection did not choose the configured fallback");
+		mngl::imgui_context gui(window, {.regular = selected});
 		ImGui::GetIO().IniFilename = nullptr;
+		for (const ImWchar code_point : {ImWchar{0x401}, ImWchar{0x44f}, ImWchar{0x3bb}})
+		{
+			require(ImGui::GetIO().FontDefault->IsGlyphInFont(code_point),
+			        "The selected font cannot render the requested glyph");
+		}
+
+		const auto dark_background = gui.dock_background_color();
+		gui.set_theme(mngl::imgui_compat::theme::light);
+		const auto light_background = gui.dock_background_color();
+		require(gui.theme() == mngl::imgui_compat::theme::light && dark_background != light_background,
+		        "Switching themes did not update the docking background");
+		gui.set_user_scale(1.5f);
+		draw_overlay(window, gui);
+		require(gui.dock_background_color() == light_background &&
+		            std::abs(ImGui::GetStyle().FontScaleDpi - gui.effective_scale()) < 0.001f,
+		        "Applying the UI scale lost the selected theme or the font scale");
+		gui.set_theme(mngl::imgui_compat::theme::dark);
+		require(gui.dock_background_color() == dark_background,
+		        "Switching back to the dark theme did not restore its docking color");
 
 		const auto initial_format = window.swapchain_texture_format();
 		require(initial_format != mngl::gpu::texture_format::invalid,

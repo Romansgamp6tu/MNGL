@@ -162,6 +162,8 @@ namespace mngl::imgui_compat::detail
 		ImGuiWindowFlags result = ImGuiWindowFlags_None;
 		if (options.no_scrollbar) result |= ImGuiWindowFlags_NoScrollbar;
 		if (options.no_scroll_with_mouse) result |= ImGuiWindowFlags_NoScrollWithMouse;
+		if (options.horizontal_scrollbar)
+			result |= ImGuiWindowFlags_HorizontalScrollbar;
 		return result;
 	}
 
@@ -194,7 +196,15 @@ namespace mngl::imgui_compat::detail
 		if (options.inner_horizontal_borders) result |= ImGuiTableFlags_BordersInnerH;
 		if (options.inner_vertical_borders) result |= ImGuiTableFlags_BordersInnerV;
 		if (options.stretch_columns) result |= ImGuiTableFlags_SizingStretchSame;
+		else if (options.scroll_x)
+			result |= ImGuiTableFlags_SizingFixedFit;
 		if (options.no_saved_settings) result |= ImGuiTableFlags_NoSavedSettings;
+		if (options.scroll_x)
+			result |= ImGuiTableFlags_ScrollX;
+		if (options.scroll_y)
+			result |= ImGuiTableFlags_ScrollY;
+		if (options.outer_borders)
+			result |= ImGuiTableFlags_BordersOuter;
 		return result;
 	}
 
@@ -620,10 +630,28 @@ namespace mngl
 	{
 		if (!owner || !owner->context || !visible) return {};
 		if (columns <= 0) [[unlikely]] throw std::invalid_argument("Dear ImGui tables require at least one column");
+		if (!std::isfinite(options.outer_size.x) || !std::isfinite(options.outer_size.y) ||
+		    !std::isfinite(options.inner_width) || options.inner_width < 0.0f) [[unlikely]]
+		{
+			throw std::invalid_argument(
+			    "Dear ImGui table dimensions must be finite and inner width non-negative");
+		}
+		if (options.frozen_columns < 0 || options.frozen_rows < 0 || options.frozen_rows > 127) [[unlikely]]
+		{
+			throw std::invalid_argument("Freeze counts must be non-negative with at most 127 frozen rows");
+		}
 		owner->make_current();
 		const std::string terminated = imgui_compat::detail::widget_label(id);
 		if (!ImGui::BeginTable(terminated.c_str(), columns,
-		                      imgui_compat::detail::to_imgui_table_flags(options))) return {};
+		                       imgui_compat::detail::to_imgui_table_flags(options),
+		                       ImVec2(options.outer_size.x, options.outer_size.y), options.inner_width))
+		{
+			return {};
+		}
+		if (options.frozen_columns || options.frozen_rows)
+		{
+			ImGui::TableSetupScrollFreeze(std::min(options.frozen_columns, columns), options.frozen_rows);
+		}
 		return window_scope(*owner, true, end_action::table);
 	}
 
@@ -655,6 +683,17 @@ namespace mngl
 
 	inline void imgui_context::window_scope::next_row(float minimum_height) const
 	{
+		advance_table_row(ImGuiTableRowFlags_None, minimum_height);
+	}
+
+	inline void imgui_context::window_scope::next_header_row(float minimum_height) const
+	{
+		advance_table_row(ImGuiTableRowFlags_Headers, minimum_height);
+	}
+
+	inline void imgui_context::window_scope::advance_table_row(ImGuiTableRowFlags flags,
+	                                                           float minimum_height) const
+	{
 		if (!owner || !owner->context || !visible) return;
 		if (end != end_action::table) [[unlikely]] throw std::logic_error("Rows can only be advanced inside an MNGL table scope");
 		if (!std::isfinite(minimum_height) || minimum_height < 0.0f) [[unlikely]]
@@ -662,7 +701,7 @@ namespace mngl
 			throw std::invalid_argument("Dear ImGui table row height must be finite and non-negative");
 		}
 		owner->make_current();
-		ImGui::TableNextRow(ImGuiTableRowFlags_None, minimum_height);
+		ImGui::TableNextRow(flags, minimum_height);
 	}
 
 	inline bool imgui_context::window_scope::next_column() const
@@ -692,6 +731,66 @@ namespace mngl
 		if (end != end_action::table) [[unlikely]] throw std::logic_error("Table headers require an MNGL table scope");
 		owner->make_current();
 		ImGui::TableHeadersRow();
+	}
+
+	inline void imgui_context::window_scope::table_header(std::string_view label) const
+	{
+		if (!owner || !owner->context || !visible)
+			return;
+		if (end != end_action::table) [[unlikely]]
+		{
+			throw std::logic_error("Table headers require an MNGL table scope");
+		}
+		owner->make_current();
+		if (ImGui::TableGetColumnIndex() < 0) [[unlikely]]
+		{
+			throw std::logic_error("Select a table column before drawing its header");
+		}
+		const std::string terminated = imgui_compat::detail::widget_label(label);
+		ImGui::TableHeader(terminated.c_str());
+	}
+
+	inline void imgui_context::window_scope::set_cell_background(const ::mngl::color& value) const
+	{
+		if (!owner || !owner->context || !visible)
+			return;
+		if (end != end_action::table) [[unlikely]]
+		{
+			throw std::logic_error("Cell colors require an MNGL table scope");
+		}
+		owner->make_current();
+		if (ImGui::TableGetColumnIndex() < 0) [[unlikely]]
+		{
+			throw std::logic_error("Select a table column before coloring its cell");
+		}
+		ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, imgui_compat::detail::to_imgui_color32(value));
+	}
+
+	template <typename Draw>
+	    requires std::invocable<Draw&, int>
+	inline void imgui_context::window_scope::for_each_visible_row(int count, Draw&& draw,
+	                                                              std::optional<int> included_row) const
+	{
+		if (!owner || !owner->context || !visible)
+			return;
+		if (count < 0 || (included_row && (*included_row < 0 || *included_row >= count))) [[unlikely]]
+		{
+			throw std::invalid_argument("Invalid visible row count or included row index");
+		}
+		if (count == 0)
+			return;
+		owner->make_current();
+		ImGuiListClipper clipper;
+		clipper.Begin(count);
+		if (included_row)
+			clipper.IncludeItemByIndex(*included_row);
+		while (clipper.Step())
+		{
+			for (int index = clipper.DisplayStart; index < clipper.DisplayEnd; ++index)
+			{
+				draw(int{index});
+			}
+		}
 	}
 
 	inline imgui_context::id_scope imgui_context::window_scope::push_id(std::string_view id) const
@@ -787,13 +886,24 @@ namespace mngl
 		const ImVec2 position = ImGui::GetCursorScreenPos();
 		(void)ImGui::InvisibleButton(terminated.c_str(), ImVec2(size.x, size.y), flags);
 		const imgui_compat::item_state item = last_item();
+		std::optional<mouse_button> pressed_button;
+		if (item.activated)
+		{
+			// Check in the same order as InvisibleButton when multiple buttons are enabled.
+			if (options.left_button && item.clicked_left)
+				pressed_button = mouse_button::left;
+			else if (options.right_button && item.clicked_right)
+				pressed_button = mouse_button::right;
+			else if (options.middle_button && item.clicked_middle)
+				pressed_button = mouse_button::middle;
+		}
 		const ImGuiIO& io = ImGui::GetIO();
 		const bool has_mouse = std::isfinite(io.MousePos.x) && std::isfinite(io.MousePos.y) &&
 		                      io.MousePos.x > -1.0e10f && io.MousePos.y > -1.0e10f;
 		ImDrawList* list = ImGui::GetWindowDrawList();
 		list->PushClipRect(position, ImVec2(position.x + size.x, position.y + size.y), true);
-		return canvas_scope(*owner, {position.x, position.y}, size, list, item,
-		                    {io.MousePos.x, io.MousePos.y}, has_mouse);
+		return canvas_scope(*owner, {position.x, position.y}, size, list, item, ImGui::GetItemID(),
+		                    pressed_button, {io.MousePos.x, io.MousePos.y}, has_mouse);
 	}
 
 	inline imgui_context::id_scope::~id_scope() noexcept
@@ -816,9 +926,13 @@ namespace mngl
 
 	inline imgui_context::canvas_scope::canvas_scope(imgui_context& owner, glm::vec2 origin, glm::vec2 extent,
 	                                                 void* draw_list, imgui_compat::item_state item,
-	                                                 glm::vec2 mouse_position, bool has_mouse_position) noexcept
+	                                                 ImGuiID canvas_id,
+	                                                 std::optional<mouse_button> pressed_button,
+	                                                 glm::vec2 mouse_position,
+	                                                 bool has_mouse_position) noexcept
 	    : owner(&owner), origin(origin), extent(extent), draw_list(draw_list), item(item),
-	      mouse(mouse_position), has_mouse(has_mouse_position)
+	      canvas_id(canvas_id), pressed_button(pressed_button), mouse(mouse_position),
+	      has_mouse(has_mouse_position)
 	{
 	}
 
@@ -859,6 +973,61 @@ namespace mngl
 		return ImGui::IsMouseDragging(imgui_compat::detail::to_imgui_mouse_button(button), threshold);
 	}
 
+	inline imgui_compat::canvas_drag_event imgui_context::canvas_scope::track_drag(
+	    imgui_compat::canvas_drag& state, mouse_button button, float threshold) const
+	{
+		if (!std::isfinite(threshold)) [[unlikely]]
+			throw std::invalid_argument("Dear ImGui drag threshold must be finite");
+		if (!owner || !owner->context)
+		{
+			state.reset();
+			return {};
+		}
+		if (pressed_button == button && has_mouse)
+		{
+			state.owner = owner;
+			state.canvas_id = canvas_id;
+			state.button = button;
+			state.press_position = mouse;
+			state.drag_position = mouse;
+			state.dragging = false;
+			return {.pressed = true};
+		}
+		if (state.owner != owner || state.canvas_id != canvas_id || state.button != button)
+		{
+			state.reset();
+			return {};
+		}
+
+		owner->make_current();
+		const ImGuiIO& io = ImGui::GetIO();
+		const auto button_index = imgui_compat::detail::to_imgui_mouse_button(button);
+		const bool released = item.deactivated && io.MouseReleased[button_index];
+		if (!item.active && !released)
+		{
+			state.reset();
+			return {};
+		}
+		const float drag_threshold = threshold < 0.0f ? io.MouseDragThreshold : threshold;
+		glm::vec2 offset{};
+		if (has_mouse)
+		{
+			const glm::vec2 travel = mouse - state.press_position;
+			const float distance_squared = glm::dot(travel, travel);
+			state.dragging |= distance_squared > 0.0f && distance_squared >= drag_threshold * drag_threshold;
+			if (state.dragging)
+			{
+				offset = mouse - state.drag_position;
+				state.drag_position = mouse;
+			}
+		}
+		const imgui_compat::canvas_drag_event event{
+		    .released = released, .dragging = state.dragging, .offset = offset};
+		if (released)
+			state.reset();
+		return event;
+	}
+
 	inline std::optional<glm::vec2> imgui_context::canvas_scope::mouse_position() const noexcept
 	{
 		if (!has_mouse) return std::nullopt;
@@ -886,6 +1055,24 @@ namespace mngl
 		const ImVec2 maximum(minimum.x + bounds.size.x, minimum.y + bounds.size.y);
 		static_cast<ImDrawList*>(draw_list)->AddRectFilled(
 		    minimum, maximum, imgui_compat::detail::to_imgui_color32(tint), rounding);
+	}
+
+	inline void imgui_context::canvas_scope::fill_linear_gradient(const ::mngl::rectangle& bounds,
+	                                                              const ::mngl::color& first,
+	                                                              const ::mngl::color& last,
+	                                                              imgui_compat::gradient_axis axis) const
+	{
+		if (!owner || !owner->context || !draw_list)
+			return;
+		imgui_compat::detail::validate_canvas_bounds(bounds);
+		owner->make_current();
+		const ImVec2 minimum(origin.x + bounds.pos.x, origin.y + bounds.pos.y);
+		const ImVec2 maximum(minimum.x + bounds.size.x, minimum.y + bounds.size.y);
+		const ImU32 start = imgui_compat::detail::to_imgui_color32(first);
+		const ImU32 end = imgui_compat::detail::to_imgui_color32(last);
+		const bool horizontal = axis == imgui_compat::gradient_axis::horizontal;
+		static_cast<ImDrawList*>(draw_list)->AddRectFilledMultiColor(
+		    minimum, maximum, start, horizontal ? end : start, end, horizontal ? start : end);
 	}
 
 	inline void imgui_context::canvas_scope::draw_rectangle(const ::mngl::rectangle& bounds,

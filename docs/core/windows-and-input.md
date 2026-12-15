@@ -275,6 +275,39 @@ SDL-специфичные возможности тоже доступны че
 
 <a id="actions-and-contexts"></a>
 
+## Сочетания клавиш {#key-chords}
+
+Для обработки очереди отдельных событий используйте `mngl::key_chord` из
+`<MNGL/key_chord.hpp>`. Сравнение использует код клавиши, модификаторы и признак
+повтора из конкретного `key_down`. Приложение само выбирает окно, очередь и
+условия выполнения команды.
+
+```cpp
+using mngl::key_chord;
+using mngl::keymod;
+using mngl::key_repeat;
+using mngl::scancode;
+
+constexpr key_chord undo{scancode::z, keymod::ctrl, keymod::shift | keymod::alt | keymod::gui};
+constexpr key_chord move_left{.code = scancode::left, .repeat = key_repeat::allow};
+
+if (undo.matches(event))
+    queue_undo();
+if (move_left.matches(event))
+    queue_move_left();
+```
+
+Для совпадения обязательны все указанные группы модификаторов, а любой запрещённый
+модификатор отклоняет событие. `ctrl`, `shift`, `alt` и `gui` в обязательной
+маске принимают любую сторону. Для конкретной стороны используйте, например,
+`lctrl`. Повтор включается отдельно для каждого сочетания.
+
+Для своего редактора вызовите `window.set_text_input(editor_active)` на главном
+потоке. Окно включает текстовые события SDL при активном редакторе и фокусе
+клавиатуры. С Dear ImGui вызовите метод после завершения кадра с
+`custom_editor_active || gui.wants_text_input()`, чтобы учитывать текстовые поля
+ImGui, активные в только что завершённом кадре.
+
 ## Действия и контексты ввода
 
 `mngl::action_map` связывает названия действий проекта с физическими устройствами.
@@ -478,6 +511,50 @@ if (auto panel = ui.window("Tree"))
 
 `child()`, `begin_combo()`, `popup()`, `modal()`, `context_popup()`, `tab_bar()`, `tab()`, `table()`, `tooltip()`, `disabled()` и `tree_node()` возвращают scope с RAII-завершением соответствующего блока. Закрывающая операция вызывается при выходе из области, даже если дочернее окно оказалось скрыто. `last_item()`, `focused()`, `available_size()`, `cursor_screen_position()`, `metrics()` и методы прокрутки дают нужное состояние без доступа к ImGui IO или style-структурам.
 
+Для прокручиваемой таблицы включите `scroll_x` и `scroll_y`, а размер видимой области задайте через
+`outer_size`. При горизонтальной прокрутке `inner_width` задаёт ширину содержимого для расчёта
+растягиваемых столбцов. `frozen_columns` закрепляет первые столбцы при горизонтальной прокрутке,
+`frozen_rows` закрепляет верхние строки при вертикальной. Для обычной шапки используйте
+`table_headers_row()`. Чтобы разместить в шапке свои виджеты, начните строку через
+`next_header_row()` и выбирайте ячейки через `next_column()`. В выбранной ячейке можно
+вызвать `table_header(label)`, отрисовать другой виджет или задать фон через
+`set_cell_background(color)`. Класс `imgui_compat::widgets::table` принимает те же параметры и передаёт
+своей функции отрисовки тот же scope.
+
+```cpp
+if (auto table = panel.table("Results", 2, {.scroll_x = true,
+                                           .scroll_y = true,
+                                           .outer_size = {320.0f, 160.0f},
+                                           .frozen_columns = 1,
+                                           .frozen_rows = 1}))
+{
+	table.setup_column("Index", 90.0f);
+	table.setup_column("Result", 360.0f);
+	table.next_header_row();
+	if (table.next_column())
+		table.table_header("Index");
+	if (table.next_column() && table.small_button("Refresh"))
+		refresh_results();
+
+	table.for_each_visible_row(result_count, [&](int row)
+	{
+		table.next_row();
+		if (table.next_column())
+			table.text(row);
+		if (table.next_column())
+			table.text(results[row]);
+	});
+}
+```
+
+`for_each_visible_row()` также работает в окне и дочерней области. Функция отрисовки
+должна выводить по одной строке одинаковой высоты на каждый полученный индекс. Первую строку
+ImGui может отрисовать для измерения высоты.
+Необязательный третий аргумент добавляет строку по её индексу в отрисовку даже за пределами
+видимой области. Например, журнал может добавить последнюю строку при автопрокрутке и
+вызвать `scroll_here_y(1.0f)` после её отрисовки. Для горизонтальной прокрутки дочерней
+области задайте `child_options::horizontal_scrollbar`.
+
 Окно можно связать с переменной видимости через `frame.window(title, open, options)` или `dockspace.window(title, open, options)`. `window_options` задаёт типичные настройки заголовка, изменения размера и позиции, прокрутки, фона, меню, навигации и docking без битовых флагов ImGui.
 
 Для интерактивной области с пользовательской отрисовкой используйте `canvas()`. Он создаёт hit target, сообщает состояние мыши и ограничивает рисунок прямоугольником canvas:
@@ -497,7 +574,27 @@ if (canvas)
 }
 ```
 
-`canvas_scope` рисует изображения MNGL, залитые и обведённые прямоугольники, линии и текст через внутренний ImGui draw list. `frame_scope::key_pressed()`, `mouse_down()`, `mouse_clicked()`, `mouse_double_clicked()`, `mouse_dragging()`, `input()`, `main_viewport()`, `set_next_window_position()` и `set_next_window_size()` покрывают состояние клавиатуры, мыши и главного viewport типами MNGL.
+`canvas_scope` рисует изображения MNGL, прямоугольники, линии и текст. Вызов
+`fill_linear_gradient(bounds, first, last)` задаёт горизонтальную заливку от левого края
+к правому. `gradient_axis::vertical` меняет направление на заливку сверху вниз.
+Цвета на обоих концах могут иметь разную прозрачность.
+
+Храните `imgui_compat::canvas_drag` между кадрами и передавайте его в
+`canvas.track_drag(state, button, threshold)` один раз за кадр. Порог задаётся в
+пикселях координат UI. Отрицательный порог использует настройку Dear ImGui.
+Смещение `offset` на первом кадре перетаскивания включает путь от точки нажатия.
+Дальше оно содержит движение с предыдущего измерения. Событие `released` приходит
+и при отпускании за пределами canvas. Если `dragging` было истинным, оно остаётся
+истинным и в событии отпускания. Сбросьте состояние через `reset()`, когда область
+скрывается или приложение отменяет жест.
+
+Для анимаций `<MNGL/interpolation.hpp>` предоставляет `interpolation_progress(elapsed, duration)`
+и `interpolate_over_time(from, to, elapsed, duration)`. Передавайте интервалы
+`std::chrono::duration` и при необходимости выбирайте `mngl::easing::smoothstep`.
+Линейная интерполяция используется по умолчанию. Нулевая или отрицательная длительность
+сразу даёт конечное значение.
+
+`frame_scope::key_pressed()`, `mouse_down()`, `mouse_clicked()`, `mouse_double_clicked()`, `mouse_dragging()`, `input()`, `main_viewport()`, `set_next_window_position()` и `set_next_window_size()` покрывают состояние клавиатуры, мыши и главного viewport типами MNGL.
 
 ## Виджеты-объекты с собственным состоянием
 
@@ -833,6 +930,20 @@ while (mngl::input::next_frame())
 ```
 
 Пути шрифтов трактуются относительно текущей рабочей папки процесса; пустой путь у начертания использует regular-шрифт. Размеры задаются в логических пикселях и могут меняться через `use_font()`.
+
+### Тема и системный шрифт
+
+`imgui_context::set_theme(imgui_compat::theme::light)` сразу обновляет палитру. Для тёмной темы используйте `theme::dark`. Выбранная палитра сохраняется при изменении DPI и пользовательского масштаба. `dock_background_color()` возвращает текущий цвет пустой области докинга. Его можно передать в `window.frame()` для очистки фона окна.
+
+```cpp
+mngl::imgui_compat::font_config fonts;
+fonts.regular = mngl::imgui_compat::select_system_font(
+    U"ПрограммаЛентаНастройкиλ", {.file = "assets/Roboto-Medium.ttf", .size_pixels = 18.0f});
+mngl::imgui_context gui(window, fonts);
+gui.set_theme(mngl::imgui_compat::theme::light);
+```
+
+`select_system_font` проверяет наличие всех переданных глифов у шрифтов в стандартных системных каталогах Windows, macOS и Linux. Если подходящий шрифт недоступен, функция возвращает переданный `font_source`. Запасной файл поставляется приложением и должен содержать нужные глифы. Пустой путь использует встроенный шрифт Dear ImGui.
 
 ### Масштабирование HiDPI и пользовательский масштаб
 

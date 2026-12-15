@@ -3,6 +3,7 @@
 #define APP_FLAGS (SDL_INIT_VIDEO | SDL_INIT_EVENTS)
 #include "../MNGL/input.hpp"
 #include "../MNGL/action_map.hpp"
+#include "../MNGL/key_chord.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -247,6 +248,40 @@ namespace
 		        "queued ImGui text did not survive its SDL event payload");
 		mngl::event_manager::set_imgui_input_enabled(false);
 	}
+
+	void test_key_chords()
+	{
+		using mngl::key_chord;
+		using mngl::key_repeat;
+		using mngl::keymod;
+		using mngl::scancode;
+		constexpr key_chord command{scancode::z, keymod::ctrl | keymod::shift, keymod::alt | keymod::gui};
+		constexpr key_chord left_ctrl{scancode::z, keymod::lctrl};
+		constexpr key_chord movement{.code = scancode::left, .repeat = key_repeat::allow};
+		constexpr key_chord keypad{
+		    .code = scancode::kp_4, .forbidden = keymod::num, .repeat = key_repeat::allow};
+		mngl::key_down event{};
+		event.code = scancode::z;
+		event.mod = keymod::ctrl;
+		require(!command.matches(event), "chord did not require all requested modifier groups");
+		event.mod = keymod::rctrl | keymod::lshift | keymod::caps;
+		require(command.matches(event), "chord did not accept either side or ignored modifiers");
+		require(!left_ctrl.matches(event), "chord accepted the wrong modifier side");
+		event.mod = keymod::lctrl | keymod::rshift | keymod::ralt;
+		require(left_ctrl.matches(event), "chord did not accept the requested modifier side");
+		require(!command.matches(event), "chord accepted a forbidden modifier");
+		event.mod = keymod::lctrl | keymod::rshift;
+		event.repeat = true;
+		require(!command.matches(event), "chord accepted a key repeat by default");
+
+		event.code = scancode::left;
+		require(movement.matches(event), "chord did not accept a permitted key repeat");
+		require(!keypad.matches(event), "chord matched a different key");
+		event.code = scancode::kp_4;
+		require(keypad.matches(event), "chord did not match a keypad key without Num Lock");
+		event.mod = keymod::num;
+		require(!keypad.matches(event), "chord accepted a forbidden lock modifier");
+	}
 } // namespace
 
 int main()
@@ -262,6 +297,7 @@ int main()
 		test_action_aggregation();
 		test_flipped_wheel();
 		test_imgui_text_ownership();
+		test_key_chords();
 		return 0;
 	}
 	catch (const std::exception& error)

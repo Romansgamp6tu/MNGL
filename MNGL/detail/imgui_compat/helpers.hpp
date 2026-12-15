@@ -1,6 +1,7 @@
 #pragma once
 
 #include "input.hpp"
+#include "paths.hpp"
 #include "render_window.hpp"
 
 #include "imgui/backends/imgui_impl_sdl3.h"
@@ -31,6 +32,12 @@
 
 namespace mngl::imgui_compat
 {
+	enum class theme : std::uint8_t
+	{
+		dark,
+		light
+	};
+
 	enum class font_role : std::uint8_t
 	{
 		regular,
@@ -45,6 +52,11 @@ namespace mngl::imgui_compat
 		std::filesystem::path file;
 		float size_pixels = 18.0f;
 	};
+
+	// Select an installed face with all requested code points, or use fallback.
+	// An empty fallback file preserves the embedded Dear ImGui default.
+	[[nodiscard]] inline font_source select_system_font(std::u32string_view required = {},
+	                                                    font_source fallback = {});
 
 	struct font_config
 	{
@@ -234,6 +246,7 @@ namespace mngl::imgui_compat
 		bool frame_style = false;
 		bool no_scrollbar = false;
 		bool no_scroll_with_mouse = false;
+		bool horizontal_scrollbar = false;
 	};
 
 	struct tab_bar_options
@@ -261,6 +274,13 @@ namespace mngl::imgui_compat
 		bool inner_vertical_borders = false;
 		bool stretch_columns = false;
 		bool no_saved_settings = false;
+		bool scroll_x = false;
+		bool scroll_y = false;
+		bool outer_borders = false;
+		glm::vec2 outer_size{};
+		float inner_width = 0.0f;
+		int frozen_columns = 0;
+		int frozen_rows = 0;
 	};
 
 	struct tree_node_options
@@ -279,6 +299,38 @@ namespace mngl::imgui_compat
 		bool left_button = true;
 		bool middle_button = false;
 		bool right_button = false;
+	};
+
+	enum class gradient_axis : std::uint8_t
+	{
+		horizontal,
+		vertical
+	};
+
+	struct canvas_drag_event
+	{
+		bool pressed = false;
+		bool released = false;
+		bool dragging = false;
+		glm::vec2 offset{};
+	};
+
+	// Keep one state per interaction across frames. Reset it if the canvas
+	// stops being drawn or the application cancels the gesture.
+	class canvas_drag
+	{
+	public:
+		[[nodiscard]] bool active() const noexcept { return owner != nullptr; }
+		void reset() noexcept { *this = {}; }
+
+	private:
+		friend class ::mngl::imgui_context;
+		const imgui_context* owner = nullptr;
+		ImGuiID canvas_id = 0;
+		mouse_button button{};
+		glm::vec2 press_position{};
+		glm::vec2 drag_position{};
+		bool dragging = false;
 	};
 
 	struct input_state
@@ -734,8 +786,6 @@ namespace mngl::imgui_compat::detail
 		const std::string filename = path_to_utf8(source.file);
 		ImFontConfig file_config{};
 		file_config.Flags |= ImFontFlags_NoLoadError;
-		static const ImWchar latin_cyrillic_ranges[] = {0x0020, 0x00FF, 0x0400, 0x052F, 0};
-		file_config.GlyphRanges = latin_cyrillic_ranges;
 		ImFont* font = atlas.AddFontFromFileTTF(filename.c_str(), source.size_pixels, &file_config);
 		if (!font) [[unlikely]]
 		{
@@ -744,11 +794,12 @@ namespace mngl::imgui_compat::detail
 		return font;
 	}
 
-	inline void apply_vs_dark_style(float scale = 1.0f)
+	inline void apply_ui_scale(ImGuiStyle& current, float scale)
 	{
-		ImGui::StyleColorsDark();
-
-		ImGuiStyle& style = ImGui::GetStyle();
+		ImGuiStyle style;
+		style.FontSizeBase = current.FontSizeBase;
+		style.FontScaleMain = current.FontScaleMain;
+		std::ranges::copy(current.Colors, style.Colors);
 		style.WindowPadding = ImVec2(10.0f, 10.0f);
 		style.FramePadding = ImVec2(8.0f, 5.0f);
 		style.ItemSpacing = ImVec2(8.0f, 6.0f);
@@ -763,12 +814,14 @@ namespace mngl::imgui_compat::detail
 		style.TabRounding = 4.0f;
 		style.WindowBorderSize = 1.0f;
 
-		if (scale > 0.0f && std::isfinite(scale) && std::abs(scale - 1.0f) > 0.001f)
-		{
-			style.ScaleAllSizes(scale);
-		}
-		style.FontScaleDpi = (scale > 0.0f && std::isfinite(scale)) ? scale : 1.0f;
+		style.ScaleAllSizes(scale);
+		style.FontScaleDpi = scale;
+		current = style;
+	}
 
+	inline void apply_vs_dark_style(ImGuiStyle& style)
+	{
+		ImGui::StyleColorsDark(&style);
 		const auto color = [](ImU32 value, float alpha = 1.0f)
 		{
 			return ImVec4(static_cast<float>((value >> 16) & 0xFF) / 255.0f,
@@ -842,3 +895,61 @@ namespace mngl::imgui_compat::detail
 		colors[ImGuiCol_ModalWindowDimBg] = color(0x1E1E1E, 0.75f);
 	}
 } // namespace mngl::imgui_compat::detail
+
+namespace mngl::imgui_compat
+{
+	inline font_source select_system_font(std::u32string_view required, font_source fallback)
+	{
+		if (!std::isfinite(fallback.size_pixels) || fallback.size_pixels <= 0.0f)
+		{
+			throw std::invalid_argument("ImGui font size must be finite and positive");
+		}
+#ifdef _WIN32
+		const char* windows = SDL_GetEnvironmentVariable(SDL_GetEnvironment(), "SystemRoot");
+		const auto directory =
+		    windows ? paths::detail::from_utf8(windows) / "Fonts" : std::filesystem::path{};
+		if (directory.empty())
+		{
+			return fallback;
+		}
+		const std::array candidates{directory / "segoeui.ttf", directory / "arial.ttf",
+		                            directory / "tahoma.ttf"};
+#elif defined(__APPLE__)
+		const std::array<std::filesystem::path, 3> candidates{
+		    "/System/Library/Fonts/Supplemental/Arial.ttf", "/System/Library/Fonts/Supplemental/Verdana.ttf",
+		    "/Library/Fonts/Arial.ttf"};
+#else
+		const std::array<std::filesystem::path, 7> candidates{
+		    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+		    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+		    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+		    "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+		    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+		    "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+		    "/usr/share/fonts/noto/NotoSans-Regular.ttf"};
+#endif
+		ImFontAtlas probe;
+		ImFontConfig config;
+		config.Flags |= ImFontFlags_NoLoadError;
+		for (const auto& file : candidates)
+		{
+			const auto filename = detail::path_to_utf8(file);
+			ImFont* font = probe.AddFontFromFileTTF(filename.c_str(), fallback.size_pixels, &config);
+			if (!font)
+			{
+				continue;
+			}
+			const auto has_glyph = [font](char32_t code_point)
+			{
+				return code_point != 0 && code_point <= IM_UNICODE_CODEPOINT_MAX &&
+				       font->IsGlyphInFont(static_cast<ImWchar>(code_point));
+			};
+			if (std::ranges::all_of(required, has_glyph))
+			{
+				return {file, fallback.size_pixels};
+			}
+			probe.RemoveFont(font);
+		}
+		return fallback;
+	}
+} // namespace mngl::imgui_compat

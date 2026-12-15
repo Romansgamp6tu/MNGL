@@ -254,9 +254,17 @@ namespace mngl
 			                                                 const ::mngl::color& value) const;
 
 			void next_row(float minimum_height = 0.0f) const;
+			void next_header_row(float minimum_height = 0.0f) const;
 			[[nodiscard]] bool next_column() const;
 			void setup_column(std::string_view label, float initial_width = 0.0f) const;
 			void table_headers_row() const;
+			void table_header(std::string_view label) const;
+			void set_cell_background(const ::mngl::color& value) const;
+
+			// Submit one row of equal height per index. An included row is visited even when clipped.
+			template <typename Draw>
+			    requires std::invocable<Draw&, int>
+			void for_each_visible_row(int count, Draw&& draw, std::optional<int> included_row = {}) const;
 
 			[[nodiscard]] dockspace_scope dockspace(std::string_view id) const;
 			[[nodiscard]] font_scope use_font(imgui_compat::font_role role, float size_pixels = 0.0f) const;
@@ -284,6 +292,7 @@ namespace mngl
 			             const imgui_compat::window_options& options = {},
 			             std::optional<ImGuiID> dockspace_id = std::nullopt, bool* open = nullptr);
 			window_scope(imgui_context& owner, bool visible, end_action end) noexcept;
+			void advance_table_row(ImGuiTableRowFlags flags, float minimum_height) const;
 
 			imgui_context* owner = nullptr;
 			bool visible = false;
@@ -470,10 +479,18 @@ namespace mngl
 			[[nodiscard]] bool clicked(mouse_button button) const noexcept;
 			[[nodiscard]] bool double_clicked(mouse_button button) const;
 			[[nodiscard]] bool dragging(mouse_button button, float threshold = -1.0f) const;
+			// Reports a press on this canvas, then tracks movement and release outside it.
+			// The first drag offset includes the movement used to cross the threshold.
+			[[nodiscard]] imgui_compat::canvas_drag_event track_drag(imgui_compat::canvas_drag& state,
+			                                                         mouse_button button,
+			                                                         float threshold = -1.0f) const;
 			[[nodiscard]] std::optional<glm::vec2> mouse_position() const noexcept;
 			[[nodiscard]] glm::vec2 measure_text(std::string_view text) const;
 			void fill_rectangle(const ::mngl::rectangle& bounds, const ::mngl::color& tint,
 			                    float rounding = 0.0f) const;
+			void fill_linear_gradient(
+			    const ::mngl::rectangle& bounds, const ::mngl::color& first, const ::mngl::color& last,
+			    imgui_compat::gradient_axis axis = imgui_compat::gradient_axis::horizontal) const;
 			void draw_rectangle(const ::mngl::rectangle& bounds, const ::mngl::color& tint,
 			                    float thickness = 1.0f, float rounding = 0.0f) const;
 			void draw_line(glm::vec2 start, glm::vec2 end, const ::mngl::color& tint,
@@ -486,13 +503,16 @@ namespace mngl
 		private:
 			friend class window_scope;
 			canvas_scope(imgui_context& owner, glm::vec2 origin, glm::vec2 extent, void* draw_list,
-			             imgui_compat::item_state item, glm::vec2 mouse_position,
+			             imgui_compat::item_state item, ImGuiID canvas_id,
+			             std::optional<mouse_button> pressed_button, glm::vec2 mouse_position,
 			             bool has_mouse_position) noexcept;
 			imgui_context* owner = nullptr;
 			glm::vec2 origin{};
 			glm::vec2 extent{};
 			void* draw_list = nullptr;
 			imgui_compat::item_state item{};
+			ImGuiID canvas_id = 0;
+			std::optional<mouse_button> pressed_button;
 			glm::vec2 mouse{};
 			bool has_mouse = false;
 		};
@@ -506,6 +526,13 @@ namespace mngl
 
 		[[nodiscard]] frame_scope frame();
 		[[nodiscard]] frame_scope frame(::mngl::texture& target);
+
+		// Updated when the frame scope ends, after the current widgets report their IME needs.
+		[[nodiscard]] bool wants_text_input() const noexcept { return text_input_requested; }
+
+		void set_theme(imgui_compat::theme value);
+		[[nodiscard]] imgui_compat::theme theme() const noexcept { return m_theme; }
+		[[nodiscard]] mngl::color dock_background_color() const;
 
 		void set_user_scale(float scale)
 		{
@@ -539,6 +566,8 @@ namespace mngl
 
 		render_window* attached_window = nullptr;
 		ImGuiContext* context = nullptr;
+		decltype(ImGuiPlatformIO::Platform_SetImeDataFn) platform_set_ime_data = nullptr;
+		bool text_input_requested = false;
 		std::array<loaded_font, 5> fonts{};
 		gpu::texture_format color_target_format = gpu::texture_format::invalid;
 		::mngl::texture* requested_render_target = nullptr;
@@ -551,6 +580,7 @@ namespace mngl
 		bool draw_data_ready = false;
 		bool offscreen_mouse_captured = false;
 		bool has_last_offscreen_mouse_position = false;
+		imgui_compat::theme m_theme = imgui_compat::theme::dark;
 		float m_applied_scale = 1.0f;
 		float m_user_scale = 1.0f;
 	};
